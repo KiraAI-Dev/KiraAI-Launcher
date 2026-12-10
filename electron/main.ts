@@ -717,7 +717,11 @@ async function requestGracefulLocalShutdown(
   target: string,
 ): Promise<boolean> {
   try {
-    const sessionToken = await getWebuiSessionToken(target, await getLocalAccessToken(projectPath))
+    const sessionToken = await getWebuiSessionToken(
+      target,
+      await getLocalAccessToken(projectPath),
+      AbortSignal.timeout(LOCAL_GRACEFUL_SHUTDOWN_TIMEOUT_MS),
+    )
     if (!sessionToken) return false
     const response = await requestWithTimeout(`${target}/api/system/shutdown`, {
       method: 'POST',
@@ -1037,6 +1041,7 @@ async function removeProject(id: string): Promise<void> {
       await stopLocalProject(id)
     }
     const projects = await loadProjects()
+    if (!projects.some((project) => project.id === id)) throw new Error('PROJECT_NOT_FOUND')
     await saveProjects(projects.filter((project) => project.id !== id))
     invalidateProjectUpgradeCheck(id)
     removeProjectSessionState(id)

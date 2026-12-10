@@ -25,6 +25,39 @@ function load(file, dependencies, globals, names) {
   return exports
 }
 
+test('project registry distinguishes no projects from read, parse, validation and migration failures', async () => {
+  const state = { content: '[]', readError: null, writeError: null, writes: 0 }
+  const store = load('electron/project-store.ts', {
+    electron: { app: { getPath: () => '/data' } },
+    'node:crypto': { randomUUID: () => 'new-project' },
+    'node:path': path,
+    'node:fs': { promises: {
+      readFile: async () => { if (state.readError) throw state.readError; return state.content },
+      mkdir: async () => {},
+      writeFile: async () => { state.writes++; if (state.writeError) throw state.writeError },
+      rename: async () => {},
+    } },
+    './local-project.js': { getLocalProject: async () => { throw new Error('missing directory') } },
+  }, {})
+  assert.equal((await store.loadProjects()).length, 0)
+  state.readError = Object.assign(new Error('missing registry'), { code: 'ENOENT' })
+  assert.equal((await store.loadProjects()).length, 0)
+  state.readError = Object.assign(new Error('access denied'), { code: 'EACCES' })
+  await assert.rejects(store.loadProjects(), error => error === state.readError)
+  await assert.rejects(store.registerProject({ name: 'New', type: 'cloud', url: 'https://example.test' }))
+  assert.equal(state.writes, 0)
+  state.readError = null
+  for (const content of ['', '{', '{}', '[{}]']) {
+    state.content = content
+    await assert.rejects(store.loadProjects())
+  }
+  state.content = JSON.stringify([{ id: 'local', name: 'Local', type: 'local', projectPath: '/project' }])
+  assert.equal((await store.loadProjects())[0].id, 'local')
+  state.content = JSON.stringify([{ id: 'cloud', name: 'Cloud', type: 'cloud', url: 'https://example.test', version: 'old' }])
+  state.writeError = new Error('migration write failed')
+  await assert.rejects(store.loadProjects(), error => error === state.writeError)
+})
+
 async function fixture(t, { platform = 'win32', arch = 'x64', pythonVersion = '3.11' } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'kira-env-test-'))
   t.after(() => fs.rm(root, { recursive: true, force: true }))
@@ -490,7 +523,7 @@ async function stoppingProjectFixture() {
     saveProjects: async projects => { state.saves++; state.projects = projects },
     invalidateProjectUpgradeCheck: () => {},
     path: path.posix, process: { platform: 'win32', cwd: () => '/launcher' },
-    loadProjects: async () => state.projects,
+    loadProjects: async () => { if (state.readError) throw state.readError; return state.projects },
     getLocalProject: async () => ({ port: 5267 }), getLocalWebuiUrl: () => 'http://localhost:5267',
     writeLauncherLog: () => {}, publishProjectChange: () => {}, ensureLocalPortAvailable: async () => {},
     selectFastestPackageIndex: async () => 'https://pypi.org/simple/',
@@ -549,6 +582,21 @@ test('failed removal retains a live project and permits retrying its shutdown', 
   await retry
   assert.equal(f.state.projects.length, 0)
   assert.equal(f.state.sessions.size, 0)
+})
+
+test('removal does not save when the registry reload fails or the target disappears during shutdown', async () => {
+  for (const fails of [true, false]) {
+    const f = await stoppingProjectFixture()
+    const removing = f.api.removeProject('project')
+    const rejected = assert.rejects(removing, fails ? /read failed/ : /PROJECT_NOT_FOUND/)
+    await new Promise(resolve => setImmediate(resolve))
+    if (fails) f.state.readError = new Error('read failed')
+    else f.state.projects = []
+    f.exit()
+    await rejected
+    assert.equal(f.state.saves, 0)
+    assert.equal(f.state.removing.size, 0)
+  }
 })
 
 test('removal waits for an in-flight start even when startup fails, then stops its child', async () => {

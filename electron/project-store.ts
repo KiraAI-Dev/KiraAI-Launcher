@@ -37,23 +37,31 @@ export function toManagedProject(project: StoredProject): ManagedProject {
 }
 
 export async function loadProjects(): Promise<StoredProject[]> {
+  let content: string
   try {
-    const value = JSON.parse(await fs.readFile(projectsPath(), 'utf8'))
-    const projects = Array.isArray(value) ? value.map(sanitizeProject).filter((project): project is StoredProject => project !== null) : []
-    const needsRuntimeDataCleanup = Array.isArray(value) && value.some((project) => typeof project === 'object' && project !== null && ('version' in project || 'runtimeStartedAt' in project || 'runtimeDuration' in project))
-    if (needsRuntimeDataCleanup) await saveProjects(projects)
-    return Promise.all(projects.map(async (project) => {
-      if (project.type !== 'local' || !project.projectPath) return project
-      try {
-        const detected = await getLocalProject(project.projectPath)
-        return { ...project, host: detected.host, port: detected.port }
-      } catch {
-        return project
-      }
-    }))
-  } catch {
-    return []
+    content = await fs.readFile(projectsPath(), 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw error
   }
+  const value: unknown = JSON.parse(content)
+  if (!Array.isArray(value)) throw new Error('Invalid project registry: expected an array')
+  const projects = value.map((item) => {
+    const project = sanitizeProject(item)
+    if (!project) throw new Error('Invalid project registry: invalid project entry')
+    return project
+  })
+  const needsRuntimeDataCleanup = Array.isArray(value) && value.some((project) => typeof project === 'object' && project !== null && ('version' in project || 'runtimeStartedAt' in project || 'runtimeDuration' in project))
+  if (needsRuntimeDataCleanup) await saveProjects(projects)
+  return Promise.all(projects.map(async (project) => {
+    if (project.type !== 'local' || !project.projectPath) return project
+    try {
+      const detected = await getLocalProject(project.projectPath)
+      return { ...project, host: detected.host, port: detected.port }
+    } catch {
+      return project
+    }
+  }))
 }
 
 export async function saveProjects(projects: StoredProject[]): Promise<StoredProject[]> {
