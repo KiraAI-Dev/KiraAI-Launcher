@@ -411,6 +411,7 @@ test('missing selected Python cannot silently use an existing project venv from 
   const api = load('electron/main.ts', {}, {
     launchedProjects: new Map(), loadProjects: async () => [{ id: 'local', name: 'Project', type: 'local', projectPath: '/project' }],
     writeLauncherLog: () => {}, getLocalProject: async () => ({ port: 5267 }), getLocalWebuiUrl: () => '', ensureLocalPortAvailable: async () => {},
+    setProjectSessionState: () => {},
     path, process: { platform: 'linux' }, DEFAULT_PYTHON_PACKAGE_INDEX_URL: 'https://pypi.org/simple/', selectFastestPackageIndex: async () => undefined,
     resolveProjectEnvironment: async () => ({ python: undefined, uv: undefined, env: {} }),
   }, ['launchLocalProject'])
@@ -424,6 +425,7 @@ test('venv creation and dependency installation use the selected executable path
     const api = load('electron/main.ts', {}, {
       launchedProjects: new Map(), loadProjects: async () => [{ id: 'local', name: 'Project', type: 'local', projectPath: '/project' }],
       writeLauncherLog: () => {}, getLocalProject: async () => ({ port: 5267 }), getLocalWebuiUrl: () => '', ensureLocalPortAvailable: async () => {},
+      setProjectSessionState: () => {},
       path: path.posix, process: { platform: 'linux' }, selectFastestPackageIndex: async () => 'https://pypi.org/simple/',
       resolveProjectEnvironment: async () => ({ python: '/selected/python', uv, env }), projectVenvMatchesPython: async () => false,
       runProjectCommand: async (command, args, cwd, error, childEnv) => {
@@ -477,6 +479,7 @@ async function stoppingProjectFixture() {
   const state = { graceful: true, forceFails: false, forceStops: 0, uninstalls: 0 }
   const api = load('electron/main.ts', {}, {
     environmentUninstalling: false, stoppingLocalProjects: false, launchedProjects: running, startingProjects: new Map(), pendingProjectRestores: new Set(),
+    setProjectSessionState: () => {},
     path: path.posix, process: { platform: 'win32', cwd: () => '/launcher' },
     loadProjects: async () => [{ id: 'project', name: 'Project', type: 'local', projectPath: '/project' }],
     getLocalProject: async () => ({ port: 5267 }), getLocalWebuiUrl: () => 'http://localhost:5267',

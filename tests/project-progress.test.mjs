@@ -135,6 +135,7 @@ function deploymentFixture(failDependencies = false) {
   const health = new Promise((resolve) => { healthResolve = resolve })
   const { startLocalProject } = loadSource('electron/main.ts', {}, {
     stoppingLocalProjects: false, environmentUninstalling: false, startingProjects: new Map(), publishProjectChange: () => {}, launchedProjects: new Map(), loadProjects: async () => [{ id: 'local', name: 'Test', type: 'local', projectPath: '/project', environmentVariables: { SHARED: 'project', KIRA_LAUNCH_SOURCE: 'custom' } }],
+    setProjectSessionState: () => {},
     writeLauncherLog: () => {}, getLocalProject: async () => ({ port: 5267 }),
     getLocalWebuiUrl: () => 'http://localhost:5267', ensureLocalPortAvailable: async () => {},
     path: path.posix, process: { platform: 'linux', env: {} }, fs: { access: async () => {} },

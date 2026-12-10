@@ -325,25 +325,30 @@ function sessionStoreFixture(initial, failure) {
   }), files, writes }
 }
 
-test('project sessions tolerate a missing file and filter malformed IDs without storing runtime or secrets', async () => {
+test('project sessions tolerate a missing file and filter malformed states without storing runtime or secrets', async () => {
   const f = sessionStoreFixture()
-  assert.deepEqual(Array.from(await f.loadProjectSession()), [])
-  await f.saveProjectSession(['local', 'local', 'another'])
-  assert.equal(f.files.get('/settings/project-session.json'), '["local","another"]\n')
+  assert.deepEqual(JSON.parse(JSON.stringify(await f.loadProjectSession())), {})
+  await f.saveProjectSession({ local: { running: true }, another: { running: false } })
+  assert.deepEqual(JSON.parse(f.files.get('/settings/project-session.json')), {
+    projects: { local: { running: true }, another: { running: false } },
+  })
   assert.equal(f.files.has('/settings/project-session.json.tmp'), false)
   assert.equal(f.writes[0].options.mode, 0o600)
+  f.files.set('/settings/project-session.json', '{"projects":{"local":{"running":true},"off":{"running":false},"bad":{},"wrong":{"running":"yes"}}}')
+  assert.deepEqual(JSON.parse(JSON.stringify(await f.loadProjectSession())), { local: { running: true }, off: { running: false } })
   f.files.set('/settings/project-session.json', '["local",null,42,"",{}, "local"]')
-  assert.deepEqual(Array.from(await f.loadProjectSession()), ['local'])
+  assert.deepEqual(JSON.parse(JSON.stringify(await f.loadProjectSession())), { local: { running: true } })
   f.files.set('/settings/project-session.json', '{"ids":["local"]}')
-  assert.deepEqual(Array.from(await f.loadProjectSession()), [])
+  assert.deepEqual(JSON.parse(JSON.stringify(await f.loadProjectSession())), {})
   f.files.set('/settings/project-session.json', '{broken')
   await assert.rejects(f.loadProjectSession(), /JSON/)
 })
 
 test('an unsuccessful atomic session replacement preserves the previous snapshot', async () => {
-  const f = sessionStoreFixture('["previous"]', true)
-  await assert.rejects(f.saveProjectSession(['new']), /private disk detail/)
-  assert.equal(f.files.get('/settings/project-session.json'), '["previous"]')
+  const previous = '{"projects":{"previous":{"running":true}}}'
+  const f = sessionStoreFixture(previous, true)
+  await assert.rejects(f.saveProjectSession({ new: { running: true } }), /private disk detail/)
+  assert.equal(f.files.get('/settings/project-session.json'), previous)
 })
 
 function sessionLifecycleFixture(overrides = {}) {
@@ -353,8 +358,10 @@ function sessionLifecycleFixture(overrides = {}) {
     settingsSaveQueue: Promise.resolve(), stoppingLocalProjects: false, environmentUninstalling: false, isQuitting: false, localProjectsStopPromise: null,
     launchedProjects: new Map([['running', {}]]), startingProjects: new Map([['starting', {}]]),
     pendingProjectRestores: new Set(),
-    loadProjectSession: async () => ['local', 'local', 'cloud', 'removed'],
-    saveProjectSession: async ids => events.push(['save', Array.from(ids)]),
+    projectSessionStates: new Map(),
+    loadProjectSession: async () => ({ local: { running: true }, cloud: { running: true }, removed: { running: true } }),
+    saveProjectSessionSnapshot: async () => events.push(['save', Object.fromEntries([...f.state.projectSessionStates.entries()].map(([id, running]) => [id, { running }]))]),
+    setProjectSessionState: (id, running) => f.state.projectSessionStates.set(id, running),
     loadProjects: async () => [{ id: 'local', type: 'local' }, { id: 'cloud', type: 'cloud' }],
     startLocalProject: async id => events.push(['start', id]),
     stopLocalProject: async id => events.push(['stop', id]),
@@ -371,9 +378,9 @@ test('a session is consumed once and only existing local projects are restored',
   const f = sessionLifecycleFixture()
   await f.prepareProjectRestore()
   assert.deepEqual(Array.from(f.state.pendingProjectRestores), ['local'])
-  assert.deepEqual(f.events, [['save', []]])
+  assert.deepEqual(f.events, [['save', { local: { running: true }, cloud: { running: false } }]])
   await f.restoreLocalProjects()
-  assert.deepEqual(f.events, [['save', []], ['start', 'local'], ['changed']])
+  assert.deepEqual(f.events, [['save', { local: { running: true }, cloud: { running: false } }], ['start', 'local'], ['changed']])
   await f.restoreLocalProjects()
   assert.equal(f.events.filter(([kind]) => kind === 'start').length, 1)
 })
@@ -382,11 +389,11 @@ test('disabled restoration clears stale snapshots without starting projects', as
   const f = sessionLifecycleFixture({ currentSettings: { persistInstanceState: false } })
   await f.prepareProjectRestore()
   await f.restoreLocalProjects()
-  assert.deepEqual(f.events, [['save', []]])
+  assert.deepEqual(f.events, [['save', { local: { running: false }, cloud: { running: false } }]])
 })
 
-test('unreadable or unconsumable sessions never start instances or expose private errors', async () => {
-  for (const method of ['loadProjectSession', 'saveProjectSession']) {
+test('unreadable or unsavable sessions never start instances or expose private errors', async () => {
+  for (const method of ['loadProjectSession', 'saveProjectSessionSnapshot']) {
     const f = sessionLifecycleFixture({ [method]: async () => { throw new Error('secret path/token') } })
     await f.prepareProjectRestore()
     await f.restoreLocalProjects()
@@ -412,7 +419,9 @@ test('restoration isolates failures, cleans up a failed process, and continues t
 test('quitting snapshots running, starting and queued restores before stopping and exiting', async () => {
   const f = sessionLifecycleFixture({ pendingProjectRestores: new Set(['running', 'queued']) })
   await f.quitApplication()
-  assert.deepEqual(f.events, [['save', ['running', 'starting', 'queued']], ['stop', 'running'], ['quit']])
+  assert.deepEqual(f.events, [['save', {
+    running: { running: true }, starting: { running: true }, queued: { running: true },
+  }], ['stop', 'running'], ['quit']])
   assert.equal(f.state.stoppingLocalProjects, true)
   assert.equal(f.state.isQuitting, true)
 })
@@ -421,7 +430,7 @@ test('exit honors an accepted settings save and still stops processes when snaps
   let finishSave
   const f = sessionLifecycleFixture({
     settingsSaveQueue: new Promise(resolve => { finishSave = resolve }),
-    saveProjectSession: async () => { throw new Error('secret disk detail') },
+    saveProjectSessionSnapshot: async () => { throw new Error('secret disk detail') },
     stopLocalProject: async () => { throw new Error('private stop detail') },
   })
   const quit = f.quitApplication()
@@ -433,10 +442,12 @@ test('exit honors an accepted settings save and still stops processes when snaps
   assert.equal(JSON.stringify(f.events).includes('secret'), false)
 })
 
-test('disabled persistence writes an empty exit snapshot', async () => {
+test('disabled persistence writes a stopped exit snapshot', async () => {
   const f = sessionLifecycleFixture({ currentSettings: { persistInstanceState: false } })
   await f.quitApplication()
-  assert.deepEqual(f.events[0], ['save', []])
+  assert.deepEqual(f.events[0], ['save', {
+    running: { running: false }, starting: { running: false },
+  }])
 })
 
 test('exiting during restoration stops the restore queue and retains unattempted IDs', async () => {
@@ -451,7 +462,7 @@ test('exiting during restoration stops the restore queue and retains unattempted
   finishStart()
   await restoring
   assert.deepEqual(started, ['first'])
-  assert.ok(f.events.find(([kind, ids]) => kind === 'save' && ids.includes('second')))
+  assert.ok(f.events.find(([kind, states]) => kind === 'save' && states.second?.running === true))
 })
 
 test('manual and automatic starts share one launch and no new launch begins while exiting', async () => {
@@ -519,7 +530,10 @@ test('simultaneous update and normal exits share one snapshot write and one stop
   let finishSave
   const saved = []
   const f = sessionLifecycleFixture({
-    saveProjectSession: ids => { saved.push(Array.from(ids)); return new Promise(resolve => { finishSave = resolve }) },
+    saveProjectSessionSnapshot: () => {
+      saved.push(Object.fromEntries([...f.state.projectSessionStates.entries()].map(([id, running]) => [id, { running }])) )
+      return new Promise(resolve => { finishSave = resolve })
+    },
   })
   const updating = f.stopLocalProjectsForExit()
   const closing = f.stopLocalProjectsForExit()
@@ -528,23 +542,30 @@ test('simultaneous update and normal exits share one snapshot write and one stop
   finishSave()
   await Promise.all([updating, closing])
   assert.deepEqual(f.events, [['stop', 'running']])
+  assert.deepEqual(saved, [{ running: { running: true }, starting: { running: true } }])
 })
 
 test('a normal exit snapshot restores local instances in a fresh launcher session', async () => {
   const store = sessionStoreFixture()
+  const firstStates = new Map([['local', true]])
   const first = sessionLifecycleFixture({
     launchedProjects: new Map([['local', {}]]), startingProjects: new Map(),
-    saveProjectSession: store.saveProjectSession,
+    projectSessionStates: firstStates,
+    saveProjectSessionSnapshot: () => store.saveProjectSession(Object.fromEntries([...firstStates.entries()].map(([id, running]) => [id, { running }]))),
   })
   await first.quitApplication()
+  const secondStates = new Map()
   const second = sessionLifecycleFixture({
     loadProjectSession: store.loadProjectSession,
-    saveProjectSession: store.saveProjectSession,
+    projectSessionStates: secondStates,
+    saveProjectSessionSnapshot: () => store.saveProjectSession(Object.fromEntries([...secondStates.entries()].map(([id, running]) => [id, { running }]))),
   })
   await second.prepareProjectRestore()
   await second.restoreLocalProjects()
   assert.deepEqual(second.events, [['start', 'local'], ['changed']])
-  assert.deepEqual(Array.from(await store.loadProjectSession()), [])
+  assert.deepEqual(JSON.parse(JSON.stringify(await store.loadProjectSession())), {
+    local: { running: true }, cloud: { running: false },
+  })
 })
 
 test('exit during dependency installation prevents a late local process from spawning', async () => {
@@ -556,6 +577,7 @@ test('exit during dependency installation prevents a late local process from spa
     writeLauncherLog: () => {}, getLocalProject: async () => ({ port: 5267 }),
     getLocalWebuiUrl: () => 'http://localhost:5267', ensureLocalPortAvailable: async () => {},
     path: path.posix, process: { platform: 'linux', env: {} }, fs: { access: async () => {} },
+    setProjectSessionState: () => {},
     selectFastestPackageIndex: async () => 'https://pypi.org/simple/', projectVenvMatchesPython: async () => true, resolveProjectEnvironment: async () => ({ python: '/selected/python', uv: '/selected/uv', env: {} }),
     runProjectCommand: async () => { f.state.stoppingLocalProjects = true },
     spawn: () => { spawns++; return new EventEmitter() },
