@@ -490,7 +490,7 @@ test('exiting during restoration stops the restore queue and retains unattempted
 test('manual and automatic starts share one launch and no new launch begins while exiting', async () => {
   let launches = 0, finish
   const f = loadSource('electron/main.ts', {}, {
-    stoppingLocalProjects: false, environmentUninstalling: false, startingProjects: new Map(),
+    stoppingLocalProjects: false, environmentUninstalling: false, startingProjects: new Map(), removingProjects: new Set(),
     launchLocalProject: () => { launches++; return new Promise(resolve => { finish = resolve }) },
   }, ['startLocalProject'])
   const automatic = f.startLocalProject('local', () => {})

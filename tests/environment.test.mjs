@@ -358,7 +358,7 @@ test('runtime uninstall refuses active deployments, blocks new starts until comp
   let finish
   const running = new Map([['project', {}]])
   const globals = {
-    environmentUninstalling: false, launchedProjects: running, startingProjects: new Map(), stoppingLocalProjects: false,
+    environmentUninstalling: false, launchedProjects: running, startingProjects: new Map(), stoppingLocalProjects: false, removingProjects: new Set(),
     uninstallEnvironmentTool: () => new Promise(resolve => { finish = resolve }),
   }
   const api = load('electron/main.ts', {}, globals, ['uninstallLauncherEnvironment', 'startLocalProject'])
@@ -477,11 +477,20 @@ async function stoppingProjectFixture() {
   const child = Object.assign(new EventEmitter(), { pid: 123, exitCode: null, signalCode: null })
   const running = new Map(), timers = new Map()
   const state = { graceful: true, forceFails: false, forceStops: 0, uninstalls: 0 }
+  state.projects = [{ id: 'project', name: 'Project', type: 'local', projectPath: '/project' }]
+  state.sessions = new Map()
+  state.starting = new Map()
+  state.removing = new Set()
+  state.pending = new Set()
+  state.saves = 0
   const api = load('electron/main.ts', {}, {
-    environmentUninstalling: false, stoppingLocalProjects: false, launchedProjects: running, startingProjects: new Map(), pendingProjectRestores: new Set(),
-    setProjectSessionState: () => {},
+    environmentUninstalling: false, stoppingLocalProjects: false, launchedProjects: running, startingProjects: state.starting, pendingProjectRestores: state.pending, removingProjects: state.removing,
+    setProjectSessionState: (id, value) => state.sessions.set(id, value),
+    removeProjectSessionState: id => state.sessions.delete(id),
+    saveProjects: async projects => { state.saves++; state.projects = projects },
+    invalidateProjectUpgradeCheck: () => {},
     path: path.posix, process: { platform: 'win32', cwd: () => '/launcher' },
-    loadProjects: async () => [{ id: 'project', name: 'Project', type: 'local', projectPath: '/project' }],
+    loadProjects: async () => state.projects,
     getLocalProject: async () => ({ port: 5267 }), getLocalWebuiUrl: () => 'http://localhost:5267',
     writeLauncherLog: () => {}, publishProjectChange: () => {}, ensureLocalPortAvailable: async () => {},
     selectFastestPackageIndex: async () => 'https://pypi.org/simple/',
@@ -500,10 +509,83 @@ async function stoppingProjectFixture() {
       }
     },
     uninstallEnvironmentTool: async () => { state.uninstalls++; return [] },
-  }, ['launchLocalProject', 'stopLocalProject', 'waitForProcessExit', 'uninstallLauncherEnvironment'])
+  }, ['launchLocalProject', 'startLocalProject', 'stopLocalProject', 'waitForProcessExit', 'uninstallLauncherEnvironment', 'removeProject'])
   await api.launchLocalProject('project', () => {})
   return { api, child, running, timers, state, exit() { child.exitCode = 0; child.emit('exit', 0, null) } }
 }
+
+test('removing a running project waits for exit before deleting its registration and session state', async () => {
+  const f = await stoppingProjectFixture()
+  const removing = f.api.removeProject('project')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(f.state.saves, 0)
+  assert.equal(f.running.has('project'), true)
+  assert.equal(f.state.sessions.get('project'), true)
+  await assert.rejects(f.api.startLocalProject('project', () => {}), /LOCAL_START_FAILED/)
+  f.state.projects.push({ id: 'other', type: 'cloud' })
+  f.exit()
+  await removing
+  assert.deepEqual(f.state.projects.map(project => project.id), ['other'])
+  assert.equal(f.state.sessions.has('project'), false)
+  assert.equal(f.running.has('project'), false)
+  assert.equal(f.state.removing.size, 0)
+})
+
+test('failed removal retains a live project and permits retrying its shutdown', async () => {
+  const f = await stoppingProjectFixture()
+  f.state.graceful = false
+  f.state.forceFails = true
+  await assert.rejects(f.api.removeProject('project'), /LOCAL_STOP_FAILED/)
+  assert.equal(f.state.saves, 0)
+  assert.equal(f.state.projects.length, 1)
+  assert.equal(f.running.has('project'), true)
+  assert.equal(f.state.sessions.get('project'), true)
+  assert.equal(f.state.removing.size, 0)
+  f.state.forceFails = false
+  f.state.graceful = true
+  const retry = f.api.removeProject('project')
+  await new Promise(resolve => setImmediate(resolve))
+  f.exit()
+  await retry
+  assert.equal(f.state.projects.length, 0)
+  assert.equal(f.state.sessions.size, 0)
+})
+
+test('removal waits for an in-flight start even when startup fails, then stops its child', async () => {
+  for (const fails of [false, true]) {
+    const f = await stoppingProjectFixture()
+    let finishStart
+    f.state.starting.set('project', new Promise((resolve, reject) => {
+      finishStart = () => fails ? reject(new Error('LOCAL_START_FAILED')) : resolve()
+    }))
+    f.state.pending.add('project')
+    const removing = f.api.removeProject('project')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(f.state.pending.has('project'), false)
+    assert.equal(f.timers.size, 0)
+    assert.equal(f.state.saves, 0)
+    finishStart()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(f.timers.size, 1)
+    f.exit()
+    await removing
+    assert.equal(f.state.projects.length, 0)
+    assert.equal(f.state.sessions.size, 0)
+  }
+})
+
+test('removing a cloud registration leaves its remote instance alone', async () => {
+  const f = await stoppingProjectFixture()
+  f.state.projects.push({ id: 'cloud', type: 'cloud' })
+  f.state.sessions.set('cloud', false)
+  await f.api.removeProject('cloud')
+  assert.deepEqual(f.state.projects.map(project => project.id), ['project'])
+  assert.equal(f.running.has('project'), true)
+  assert.equal(f.state.sessions.get('project'), true)
+  assert.equal(f.state.sessions.has('cloud'), false)
+  assert.equal(f.timers.size, 0)
+  assert.equal(f.state.forceStops, 0)
+})
 
 test('runtime uninstall stays blocked from the first stop await through actual graceful process exit', async () => {
   const f = await stoppingProjectFixture()

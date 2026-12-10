@@ -223,6 +223,7 @@ function configureAutoUpdater() {
 
 const launchedProjects = new Map<string, ReturnType<typeof spawn>>()
 const startingProjects = new Map<string, Promise<void>>()
+const removingProjects = new Set<string>()
 const pendingProjectRestores = new Set<string>()
 const projectSessionStates = new Map<string, boolean>()
 let projectSessionSaveQueue: Promise<void> = Promise.resolve()
@@ -569,7 +570,7 @@ function runCommand(command: string, args: string[], timeout = 8000, env = proce
 }
 
 async function startLocalProject(id: string, report: ProjectProgressReporter): Promise<void> {
-  if (stoppingLocalProjects) throw new Error('LOCAL_START_FAILED')
+  if (stoppingLocalProjects || removingProjects.has(id)) throw new Error('LOCAL_START_FAILED')
   if (environmentUninstalling) throw new Error('ENVIRONMENT_IN_USE')
   const existing = startingProjects.get(id)
   if (existing) return existing
@@ -1025,13 +1026,23 @@ async function updateProject(value: unknown): Promise<ManagedProject> {
 }
 
 async function removeProject(id: string): Promise<void> {
-  const projects = await loadProjects()
-  if (!projects.some((project) => project.id === id)) throw new Error('PROJECT_NOT_FOUND')
-  await saveProjects(projects.filter((project) => project.id !== id))
-  invalidateProjectUpgradeCheck(id)
-  launchedProjects.delete(id)
-  pendingProjectRestores.delete(id)
-  removeProjectSessionState(id)
+  if (removingProjects.has(id)) throw new Error('LOCAL_STOP_FAILED')
+  removingProjects.add(id)
+  try {
+    const project = (await loadProjects()).find((project) => project.id === id)
+    if (!project) throw new Error('PROJECT_NOT_FOUND')
+    pendingProjectRestores.delete(id)
+    if (project.type === 'local') {
+      await startingProjects.get(id)?.catch(() => undefined)
+      await stopLocalProject(id)
+    }
+    const projects = await loadProjects()
+    await saveProjects(projects.filter((project) => project.id !== id))
+    invalidateProjectUpgradeCheck(id)
+    removeProjectSessionState(id)
+  } finally {
+    removingProjects.delete(id)
+  }
 }
 
 /** Only the launcher's own top-level document may erase its log file. */
