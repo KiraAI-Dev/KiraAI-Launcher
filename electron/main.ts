@@ -246,6 +246,11 @@ function setProjectSessionState(id: string, running: boolean): void {
   })
 }
 
+function ensureProjectSessionState(id: string): void {
+  if (projectSessionStates.has(id)) return
+  setProjectSessionState(id, false)
+}
+
 function removeProjectSessionState(id: string): void {
   projectSessionStates.delete(id)
   if (stoppingLocalProjects) return
@@ -281,7 +286,6 @@ async function restoreLocalProjects(): Promise<void> {
       await startLocalProject(id, () => undefined)
     } catch {
       await stopLocalProject(id).catch(() => undefined)
-      setProjectSessionState(id, false)
       void writeLauncherLog('WARN', 'Unable to restore a local project')
     } finally {
       pendingProjectRestores.delete(id)
@@ -1160,7 +1164,7 @@ app.whenReady().then(async () => {
   ipcMain.handle('projects:add-local', (_event, projectPath: unknown) => {
     if (typeof projectPath !== 'string') throw new Error('PROJECT_PATH_INVALID')
     return getLocalProject(projectPath).then(registerProject).then((project) => {
-      setProjectSessionState(project.id, false)
+      ensureProjectSessionState(project.id)
       return toManagedProject(project)
     })
   })
@@ -1180,7 +1184,7 @@ app.whenReady().then(async () => {
     }
     if (releaseTag !== undefined && typeof releaseTag !== 'string') throw new Error('DOWNLOAD_INPUT_INVALID')
     return downloadProject(parentPath, name, createProjectProgressReporter(_event, requestId), releaseTag).then((project) => {
-      setProjectSessionState(project.id, false)
+      ensureProjectSessionState(project.id)
       return toManagedProject(project)
     })
   })
@@ -1196,7 +1200,7 @@ app.whenReady().then(async () => {
     await getWebuiSessionToken(normalizedUrl, suppliedAccessToken || storedAccessToken)
     const tokenDetails = suppliedAccessToken ? { encryptedAccessToken: encryptAccessToken(suppliedAccessToken) } : {}
     const project = await registerProject({ name: name.trim(), type: 'cloud', url: normalizedUrl, ...tokenDetails })
-    setProjectSessionState(project.id, false)
+    ensureProjectSessionState(project.id)
     return toManagedProject(project)
   })
   ipcMain.handle('projects:update', (_event, value: unknown) => updateProject(value))

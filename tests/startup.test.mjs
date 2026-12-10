@@ -351,6 +351,17 @@ test('an unsuccessful atomic session replacement preserves the previous snapshot
   assert.equal(f.files.get('/settings/project-session.json'), previous)
 })
 
+test('session state initialization preserves an existing runtime state', () => {
+  const states = new Map([['running', true]])
+  const f = loadSource('electron/main.ts', {}, {
+    projectSessionStates: states,
+    setProjectSessionState: (id, running) => states.set(id, running),
+  }, ['ensureProjectSessionState'])
+  f.ensureProjectSessionState('running')
+  f.ensureProjectSessionState('new')
+  assert.deepEqual(Object.fromEntries(states), { running: true, new: false })
+})
+
 function sessionLifecycleFixture(overrides = {}) {
   const events = []
   const f = loadSource('electron/main.ts', {}, {
@@ -414,6 +425,17 @@ test('restoration isolates failures, cleans up a failed process, and continues t
   assert.equal(f.state.pendingProjectRestores.size, 0)
   assert.equal(f.events.filter(([kind]) => kind === 'changed').length, 2)
   assert.equal(JSON.stringify(f.events).includes('private reason'), false)
+})
+
+test('restoration keeps a running state when failed cleanup cannot stop the process', async () => {
+  const f = sessionLifecycleFixture({
+    pendingProjectRestores: new Set(['bad']),
+    projectSessionStates: new Map([['bad', true]]),
+    startLocalProject: async () => { throw new Error('private reason') },
+    stopLocalProject: async () => { throw new Error('private stop detail') },
+  })
+  await f.restoreLocalProjects()
+  assert.equal(f.state.projectSessionStates.get('bad'), true)
 })
 
 test('quitting snapshots running, starting and queued restores before stopping and exiting', async () => {
