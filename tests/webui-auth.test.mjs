@@ -52,6 +52,32 @@ test('graceful shutdown abandons stalled config and login bodies at the authenti
   }
 })
 
+test('startup deadline aborts a health body stalled after headers', async () => {
+  const controller = new AbortController()
+  let bodyStarted
+  const readingBody = new Promise(resolve => { bodyStarted = resolve })
+  const cloud = loadSource('electron/cloud.ts', {
+    electron: { net: { fetch: async (url, init) => {
+      assert.ok(url.endsWith('/api/health'))
+      return { ok: true, json: () => new Promise((resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(new Error('body aborted')), { once: true })
+        bodyStarted()
+      }) }
+    } }, safeStorage: {} },
+    'node:fs': { promises: {} }, 'node:path': path,
+  })
+  const api = loadSource('electron/main.ts', {}, {
+    requestWithTimeout: cloud.requestWithTimeout, readJson: cloud.readJson,
+    LOCAL_STARTUP_TIMEOUT_MS: 100,
+    AbortSignal: { timeout: duration => { assert.equal(duration, 100); return controller.signal } },
+  }, ['waitForLocalWebui'])
+  const startup = api.waitForLocalWebui('http://localhost:5267', { exitCode: null, killed: false })
+  const rejected = assert.rejects(startup, /LOCAL_START_TIMEOUT/)
+  await readingBody
+  controller.abort()
+  await rejected
+})
+
 function fixture({ type = 'local', authEnabled = true, accessToken = 'local-access', staleToken,
   failCookie = false, failLoad = false, mode = 'launcher', beforeLoad } = {}) {
   const target = 'http://127.0.0.1:5267'

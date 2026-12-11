@@ -691,15 +691,17 @@ async function stopLocalProject(id: string): Promise<void> {
       })
       return undefined
     })
+  if (launchedProjects.get(id) !== child) return
   if (project?.type === 'local' && project.projectPath) {
     try {
       const localProject = await getLocalProject(project.projectPath)
+      if (launchedProjects.get(id) !== child) return
       if (await requestGracefulLocalShutdown(
         project.projectPath,
         getLocalWebuiUrl(localProject.host, localProject.port ?? 5267),
       )) {
         await waitForProcessExit(child, LOCAL_GRACEFUL_SHUTDOWN_TIMEOUT_MS)
-        setProjectSessionState(id, false)
+        if (launchedProjects.get(id) === child) setProjectSessionState(id, false)
         return
       }
     } catch {
@@ -708,6 +710,7 @@ async function stopLocalProject(id: string): Promise<void> {
     }
   }
 
+  if (launchedProjects.get(id) !== child) return
   if (child.exitCode !== null || child.signalCode !== null) {
     setProjectSessionState(id, false)
     return
@@ -718,7 +721,7 @@ async function stopLocalProject(id: string): Promise<void> {
     throw new Error('LOCAL_STOP_FAILED')
   }
   await waitForProcessExit(child, LOCAL_FORCE_STOP_TIMEOUT_MS)
-  setProjectSessionState(id, false)
+  if (launchedProjects.get(id) === child) setProjectSessionState(id, false)
 }
 
 async function requestGracefulLocalShutdown(
@@ -870,16 +873,19 @@ function waitForSpawn(child: ReturnType<typeof spawn>): Promise<void> {
 
 async function waitForLocalWebui(target: string, child: ReturnType<typeof spawn>): Promise<void> {
   const deadline = Date.now() + LOCAL_STARTUP_TIMEOUT_MS
+  const signal = AbortSignal.timeout(LOCAL_STARTUP_TIMEOUT_MS)
   while (Date.now() < deadline) {
     if (child.exitCode !== null || child.killed) throw new Error('LOCAL_START_FAILED')
     try {
-      const response = await requestWithTimeout(`${target}/api/health`)
+      const response = await requestWithTimeout(`${target}/api/health`, { signal })
       const health = await readJson(response) as { status?: unknown } | null
+      if (signal.aborted) break
       if (response.ok && health?.status === 'ok') return
     } catch {
       // The service can take a moment to bind its port after dependencies are installed.
     }
-    await new Promise<void>((resolve) => setTimeout(resolve, 500))
+    if (signal.aborted) break
+    await new Promise<void>((resolve) => setTimeout(resolve, Math.min(500, Math.max(0, deadline - Date.now()))))
   }
   throw new Error('LOCAL_START_TIMEOUT')
 }

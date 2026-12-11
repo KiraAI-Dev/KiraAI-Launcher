@@ -523,14 +523,14 @@ async function stoppingProjectFixture() {
     saveProjects: async projects => { state.saves++; state.projects = projects },
     invalidateProjectUpgradeCheck: () => {},
     path: path.posix, process: { platform: 'win32', cwd: () => '/launcher' },
-    loadProjects: async () => { if (state.readError) throw state.readError; return state.projects },
+    loadProjects: async () => { await state.registryWait; if (state.readError) throw state.readError; return state.projects },
     getLocalProject: async () => ({ port: 5267 }), getLocalWebuiUrl: () => 'http://localhost:5267',
     writeLauncherLog: (...entry) => { state.logs.push(entry) }, publishProjectChange: () => {}, ensureLocalPortAvailable: async () => {},
     selectFastestPackageIndex: async () => 'https://pypi.org/simple/',
     resolveProjectEnvironment: async () => ({ python: '/managed/python', env: {} }), projectVenvMatchesPython: async () => true,
     currentSettings: { environmentVariables: {} }, mergeEnvironmentVariables: load('electron/environment-variables.ts', {}, { process }).mergeEnvironmentVariables,
     spawn: () => child, waitForSpawn: async () => {}, waitForLocalWebui: async () => {},
-    requestGracefulLocalShutdown: async () => state.graceful,
+    requestGracefulLocalShutdown: async () => { await state.shutdownWait; return state.graceful },
     LOCAL_GRACEFUL_SHUTDOWN_TIMEOUT_MS: 100, LOCAL_FORCE_STOP_TIMEOUT_MS: 50,
     setTimeout: callback => { const token = {}; timers.set(token, callback); return token }, clearTimeout: token => timers.delete(token),
     runProjectCommand: async command => {
@@ -696,6 +696,30 @@ test('registry read failures remain fatal for removal without saving or stopping
   assert.equal(f.state.forceStops, 0)
   assert.equal(f.running.has('project'), true)
   assert.equal(f.state.removing.size, 0)
+})
+
+test('an old stop preserves a replacement process during lookup and graceful shutdown waits', async () => {
+  for (const stage of ['lookup', 'failed lookup', 'graceful', 'forced']) {
+    const f = await stoppingProjectFixture()
+    let resume
+    const waiting = new Promise(resolve => { resume = resolve })
+    if (stage === 'graceful') f.state.shutdownWait = waiting
+    else if (stage === 'forced') f.state.graceful = false
+    else f.state.registryWait = waiting
+    if (stage === 'failed lookup') f.state.readError = new Error('read failed')
+    const stop = f.api.stopLocalProject('project')
+    await new Promise(resolve => setImmediate(resolve))
+    f.exit()
+    const replacement = Object.assign(new EventEmitter(), { pid: 456, exitCode: null, signalCode: null })
+    f.running.set('project', replacement)
+    f.state.sessions.set('project', true)
+    resume()
+    await stop
+    assert.equal(f.running.get('project'), replacement)
+    assert.equal(f.state.sessions.get('project'), true)
+    assert.equal(f.state.forceStops, stage === 'forced' ? 1 : 0)
+    assert.equal(f.timers.size, 0)
+  }
 })
 
 test('graceful and forced stop timeouts keep runtime removal blocked until the process exits', async () => {
