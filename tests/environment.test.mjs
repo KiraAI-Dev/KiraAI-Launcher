@@ -25,6 +25,39 @@ function load(file, dependencies, globals, names) {
   return exports
 }
 
+test('project registry distinguishes no projects from read, parse, validation and migration failures', async () => {
+  const state = { content: '[]', readError: null, writeError: null, writes: 0 }
+  const store = load('electron/project-store.ts', {
+    electron: { app: { getPath: () => '/data' } },
+    'node:crypto': { randomUUID: () => 'new-project' },
+    'node:path': path,
+    'node:fs': { promises: {
+      readFile: async () => { if (state.readError) throw state.readError; return state.content },
+      mkdir: async () => {},
+      writeFile: async () => { state.writes++; if (state.writeError) throw state.writeError },
+      rename: async () => {},
+    } },
+    './local-project.js': { getLocalProject: async () => { throw new Error('missing directory') } },
+  }, {})
+  assert.equal((await store.loadProjects()).length, 0)
+  state.readError = Object.assign(new Error('missing registry'), { code: 'ENOENT' })
+  assert.equal((await store.loadProjects()).length, 0)
+  state.readError = Object.assign(new Error('access denied'), { code: 'EACCES' })
+  await assert.rejects(store.loadProjects(), error => error === state.readError)
+  await assert.rejects(store.registerProject({ name: 'New', type: 'cloud', url: 'https://example.test' }))
+  assert.equal(state.writes, 0)
+  state.readError = null
+  for (const content of ['', '{', '{}', '[{}]']) {
+    state.content = content
+    await assert.rejects(store.loadProjects())
+  }
+  state.content = JSON.stringify([{ id: 'local', name: 'Local', type: 'local', projectPath: '/project' }])
+  assert.equal((await store.loadProjects())[0].id, 'local')
+  state.content = JSON.stringify([{ id: 'cloud', name: 'Cloud', type: 'cloud', url: 'https://example.test', version: 'old' }])
+  state.writeError = new Error('migration write failed')
+  await assert.rejects(store.loadProjects(), error => error === state.writeError)
+})
+
 async function fixture(t, { platform = 'win32', arch = 'x64', pythonVersion = '3.11' } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'kira-env-test-'))
   t.after(() => fs.rm(root, { recursive: true, force: true }))
@@ -358,7 +391,7 @@ test('runtime uninstall refuses active deployments, blocks new starts until comp
   let finish
   const running = new Map([['project', {}]])
   const globals = {
-    environmentUninstalling: false, launchedProjects: running, startingProjects: new Map(), stoppingLocalProjects: false,
+    environmentUninstalling: false, launchedProjects: running, startingProjects: new Map(), stoppingLocalProjects: false, removingProjects: new Set(),
     uninstallEnvironmentTool: () => new Promise(resolve => { finish = resolve }),
   }
   const api = load('electron/main.ts', {}, globals, ['uninstallLauncherEnvironment', 'startLocalProject'])
@@ -411,6 +444,7 @@ test('missing selected Python cannot silently use an existing project venv from 
   const api = load('electron/main.ts', {}, {
     launchedProjects: new Map(), loadProjects: async () => [{ id: 'local', name: 'Project', type: 'local', projectPath: '/project' }],
     writeLauncherLog: () => {}, getLocalProject: async () => ({ port: 5267 }), getLocalWebuiUrl: () => '', ensureLocalPortAvailable: async () => {},
+    setProjectSessionState: () => {},
     path, process: { platform: 'linux' }, DEFAULT_PYTHON_PACKAGE_INDEX_URL: 'https://pypi.org/simple/', selectFastestPackageIndex: async () => undefined,
     resolveProjectEnvironment: async () => ({ python: undefined, uv: undefined, env: {} }),
   }, ['launchLocalProject'])
@@ -424,6 +458,7 @@ test('venv creation and dependency installation use the selected executable path
     const api = load('electron/main.ts', {}, {
       launchedProjects: new Map(), loadProjects: async () => [{ id: 'local', name: 'Project', type: 'local', projectPath: '/project' }],
       writeLauncherLog: () => {}, getLocalProject: async () => ({ port: 5267 }), getLocalWebuiUrl: () => '', ensureLocalPortAvailable: async () => {},
+      setProjectSessionState: () => {},
       path: path.posix, process: { platform: 'linux' }, selectFastestPackageIndex: async () => 'https://pypi.org/simple/',
       resolveProjectEnvironment: async () => ({ python: '/selected/python', uv, env }), projectVenvMatchesPython: async () => false,
       runProjectCommand: async (command, args, cwd, error, childEnv) => {
@@ -474,18 +509,28 @@ test('empty and staging-only roots are not managed installations, while broken i
 async function stoppingProjectFixture() {
   const child = Object.assign(new EventEmitter(), { pid: 123, exitCode: null, signalCode: null })
   const running = new Map(), timers = new Map()
-  const state = { graceful: true, forceFails: false, forceStops: 0, uninstalls: 0 }
+  const state = { graceful: true, forceFails: false, forceStops: 0, uninstalls: 0, logs: [] }
+  state.projects = [{ id: 'project', name: 'Project', type: 'local', projectPath: '/project' }]
+  state.sessions = new Map()
+  state.starting = new Map()
+  state.removing = new Set()
+  state.pending = new Set()
+  state.saves = 0
   const api = load('electron/main.ts', {}, {
-    environmentUninstalling: false, stoppingLocalProjects: false, launchedProjects: running, startingProjects: new Map(), pendingProjectRestores: new Set(),
+    environmentUninstalling: false, stoppingLocalProjects: false, launchedProjects: running, startingProjects: state.starting, pendingProjectRestores: state.pending, removingProjects: state.removing,
+    setProjectSessionState: (id, value) => state.sessions.set(id, value),
+    removeProjectSessionState: id => state.sessions.delete(id),
+    saveProjects: async projects => { state.saves++; state.projects = projects },
+    invalidateProjectUpgradeCheck: () => {},
     path: path.posix, process: { platform: 'win32', cwd: () => '/launcher' },
-    loadProjects: async () => [{ id: 'project', name: 'Project', type: 'local', projectPath: '/project' }],
+    loadProjects: async () => { await state.registryWait; if (state.readError) throw state.readError; return state.projects },
     getLocalProject: async () => ({ port: 5267 }), getLocalWebuiUrl: () => 'http://localhost:5267',
-    writeLauncherLog: () => {}, publishProjectChange: () => {}, ensureLocalPortAvailable: async () => {},
+    writeLauncherLog: (...entry) => { state.logs.push(entry) }, publishProjectChange: () => {}, ensureLocalPortAvailable: async () => {},
     selectFastestPackageIndex: async () => 'https://pypi.org/simple/',
     resolveProjectEnvironment: async () => ({ python: '/managed/python', env: {} }), projectVenvMatchesPython: async () => true,
     currentSettings: { environmentVariables: {} }, mergeEnvironmentVariables: load('electron/environment-variables.ts', {}, { process }).mergeEnvironmentVariables,
     spawn: () => child, waitForSpawn: async () => {}, waitForLocalWebui: async () => {},
-    requestGracefulLocalShutdown: async () => state.graceful,
+    requestGracefulLocalShutdown: async () => { await state.shutdownWait; return state.graceful },
     LOCAL_GRACEFUL_SHUTDOWN_TIMEOUT_MS: 100, LOCAL_FORCE_STOP_TIMEOUT_MS: 50,
     setTimeout: callback => { const token = {}; timers.set(token, callback); return token }, clearTimeout: token => timers.delete(token),
     runProjectCommand: async command => {
@@ -497,10 +542,98 @@ async function stoppingProjectFixture() {
       }
     },
     uninstallEnvironmentTool: async () => { state.uninstalls++; return [] },
-  }, ['launchLocalProject', 'stopLocalProject', 'waitForProcessExit', 'uninstallLauncherEnvironment'])
+  }, ['launchLocalProject', 'startLocalProject', 'stopLocalProject', 'waitForProcessExit', 'uninstallLauncherEnvironment', 'removeProject'])
   await api.launchLocalProject('project', () => {})
   return { api, child, running, timers, state, exit() { child.exitCode = 0; child.emit('exit', 0, null) } }
 }
+
+test('removing a running project waits for exit before deleting its registration and session state', async () => {
+  const f = await stoppingProjectFixture()
+  const removing = f.api.removeProject('project')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(f.state.saves, 0)
+  assert.equal(f.running.has('project'), true)
+  assert.equal(f.state.sessions.get('project'), true)
+  await assert.rejects(f.api.startLocalProject('project', () => {}), /LOCAL_START_FAILED/)
+  f.state.projects.push({ id: 'other', type: 'cloud' })
+  f.exit()
+  await removing
+  assert.deepEqual(f.state.projects.map(project => project.id), ['other'])
+  assert.equal(f.state.sessions.has('project'), false)
+  assert.equal(f.running.has('project'), false)
+  assert.equal(f.state.removing.size, 0)
+})
+
+test('failed removal retains a live project and permits retrying its shutdown', async () => {
+  const f = await stoppingProjectFixture()
+  f.state.graceful = false
+  f.state.forceFails = true
+  await assert.rejects(f.api.removeProject('project'), /LOCAL_STOP_FAILED/)
+  assert.equal(f.state.saves, 0)
+  assert.equal(f.state.projects.length, 1)
+  assert.equal(f.running.has('project'), true)
+  assert.equal(f.state.sessions.get('project'), true)
+  assert.equal(f.state.removing.size, 0)
+  f.state.forceFails = false
+  f.state.graceful = true
+  const retry = f.api.removeProject('project')
+  await new Promise(resolve => setImmediate(resolve))
+  f.exit()
+  await retry
+  assert.equal(f.state.projects.length, 0)
+  assert.equal(f.state.sessions.size, 0)
+})
+
+test('removal does not save when the registry reload fails or the target disappears during shutdown', async () => {
+  for (const fails of [true, false]) {
+    const f = await stoppingProjectFixture()
+    const removing = f.api.removeProject('project')
+    const rejected = assert.rejects(removing, fails ? /read failed/ : /PROJECT_NOT_FOUND/)
+    await new Promise(resolve => setImmediate(resolve))
+    if (fails) f.state.readError = new Error('read failed')
+    else f.state.projects = []
+    f.exit()
+    await rejected
+    assert.equal(f.state.saves, 0)
+    assert.equal(f.state.removing.size, 0)
+  }
+})
+
+test('removal waits for an in-flight start even when startup fails, then stops its child', async () => {
+  for (const fails of [false, true]) {
+    const f = await stoppingProjectFixture()
+    let finishStart
+    f.state.starting.set('project', new Promise((resolve, reject) => {
+      finishStart = () => fails ? reject(new Error('LOCAL_START_FAILED')) : resolve()
+    }))
+    f.state.pending.add('project')
+    const removing = f.api.removeProject('project')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(f.state.pending.has('project'), false)
+    assert.equal(f.timers.size, 0)
+    assert.equal(f.state.saves, 0)
+    finishStart()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(f.timers.size, 1)
+    f.exit()
+    await removing
+    assert.equal(f.state.projects.length, 0)
+    assert.equal(f.state.sessions.size, 0)
+  }
+})
+
+test('removing a cloud registration leaves its remote instance alone', async () => {
+  const f = await stoppingProjectFixture()
+  f.state.projects.push({ id: 'cloud', type: 'cloud' })
+  f.state.sessions.set('cloud', false)
+  await f.api.removeProject('cloud')
+  assert.deepEqual(f.state.projects.map(project => project.id), ['project'])
+  assert.equal(f.running.has('project'), true)
+  assert.equal(f.state.sessions.get('project'), true)
+  assert.equal(f.state.sessions.has('cloud'), false)
+  assert.equal(f.timers.size, 0)
+  assert.equal(f.state.forceStops, 0)
+})
 
 test('runtime uninstall stays blocked from the first stop await through actual graceful process exit', async () => {
   const f = await stoppingProjectFixture()
@@ -531,6 +664,62 @@ test('a failed termination keeps the live process in use until a later exit', as
   f.exit()
   await f.api.uninstallLauncherEnvironment({ name: 'Python' })
   assert.equal(f.state.uninstalls, 1)
+})
+
+test('registry read failures still allow forced shutdown and retain live state if termination fails', async () => {
+  for (const forceFails of [false, true]) {
+    const f = await stoppingProjectFixture()
+    f.state.readError = new Error('registry read failed')
+    f.state.forceFails = forceFails
+    const stop = f.api.stopLocalProject('project')
+    const result = forceFails ? assert.rejects(stop, /LOCAL_STOP_FAILED/) : stop
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(f.state.forceStops, 1)
+    assert.equal(f.running.has('project'), true)
+    assert.equal(f.state.sessions.get('project'), true)
+    const warning = f.state.logs.find((entry) => entry[1].includes('Unable to load project registry'))
+    assert.equal(warning[2].reason, 'registry read failed')
+    assert.equal(warning[2].stack, f.state.readError.stack)
+    f.exit()
+    await result
+    assert.equal(f.running.has('project'), false)
+    assert.equal(f.state.sessions.get('project'), false)
+    assert.equal(f.timers.size, 0)
+  }
+})
+
+test('registry read failures remain fatal for removal without saving or stopping', async () => {
+  const f = await stoppingProjectFixture()
+  f.state.readError = new Error('registry read failed')
+  await assert.rejects(f.api.removeProject('project'), /registry read failed/)
+  assert.equal(f.state.saves, 0)
+  assert.equal(f.state.forceStops, 0)
+  assert.equal(f.running.has('project'), true)
+  assert.equal(f.state.removing.size, 0)
+})
+
+test('an old stop preserves a replacement process during lookup and graceful shutdown waits', async () => {
+  for (const stage of ['lookup', 'failed lookup', 'graceful', 'forced']) {
+    const f = await stoppingProjectFixture()
+    let resume
+    const waiting = new Promise(resolve => { resume = resolve })
+    if (stage === 'graceful') f.state.shutdownWait = waiting
+    else if (stage === 'forced') f.state.graceful = false
+    else f.state.registryWait = waiting
+    if (stage === 'failed lookup') f.state.readError = new Error('read failed')
+    const stop = f.api.stopLocalProject('project')
+    await new Promise(resolve => setImmediate(resolve))
+    f.exit()
+    const replacement = Object.assign(new EventEmitter(), { pid: 456, exitCode: null, signalCode: null })
+    f.running.set('project', replacement)
+    f.state.sessions.set('project', true)
+    resume()
+    await stop
+    assert.equal(f.running.get('project'), replacement)
+    assert.equal(f.state.sessions.get('project'), true)
+    assert.equal(f.state.forceStops, stage === 'forced' ? 1 : 0)
+    assert.equal(f.timers.size, 0)
+  }
 })
 
 test('graceful and forced stop timeouts keep runtime removal blocked until the process exits', async () => {

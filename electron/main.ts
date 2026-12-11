@@ -17,7 +17,7 @@ import { downloadAndRegisterProject as downloadProject } from './project-downloa
 import { listProjectReleases } from './project-releases.js'
 import { checkManagedProjectUpgrade, invalidateProjectUpgradeCheck, upgradeProject, type ProjectUpgradeTarget } from './project-upgrade.js'
 import { loadProjects, registerProject, sanitizeEnvironmentVariables, sanitizeLaunchArgs, saveProjects, toManagedProject } from './project-store.js'
-import { loadProjectSession, saveProjectSession } from './project-session.js'
+import { loadProjectSession, saveProjectSession, type ProjectSession } from './project-session.js'
 import { defaultSettings, loadSettings, sanitizeSettings, saveSettings } from './settings.js'
 import { getLaunchAtLogin, isStartupSupported, setLaunchAtLogin, shouldStartInTray, LOGIN_START_ARGUMENT } from './startup.js'
 import type { CloseAction, LauncherSettings, LauncherUpdateCheck, ManagedProject, OverviewData, ProjectProgressReporter, StoredProject } from './types.js'
@@ -223,19 +223,58 @@ function configureAutoUpdater() {
 
 const launchedProjects = new Map<string, ReturnType<typeof spawn>>()
 const startingProjects = new Map<string, Promise<void>>()
+const removingProjects = new Set<string>()
 const pendingProjectRestores = new Set<string>()
+const projectSessionStates = new Map<string, boolean>()
+let projectSessionSaveQueue: Promise<void> = Promise.resolve()
+
+function projectSessionSnapshot(): ProjectSession {
+  return Object.fromEntries([...projectSessionStates.entries()].map(([id, running]) => [id, { running }]))
+}
+
+function saveProjectSessionSnapshot(): Promise<void> {
+  const snapshot = projectSessionSnapshot()
+  const save = projectSessionSaveQueue.then(() => saveProjectSession(snapshot))
+  projectSessionSaveQueue = save.catch(() => undefined)
+  return save
+}
+
+function setProjectSessionState(id: string, running: boolean): void {
+  projectSessionStates.set(id, running)
+  if (stoppingLocalProjects) return
+  void saveProjectSessionSnapshot().catch(() => {
+    void writeLauncherLog('WARN', 'Unable to save the local project session')
+  })
+}
+
+function ensureProjectSessionState(id: string): void {
+  if (projectSessionStates.has(id)) return
+  setProjectSessionState(id, false)
+}
+
+function removeProjectSessionState(id: string): void {
+  projectSessionStates.delete(id)
+  if (stoppingLocalProjects) return
+  void saveProjectSessionSnapshot().catch(() => {
+    void writeLauncherLog('WARN', 'Unable to save the local project session')
+  })
+}
 
 async function prepareProjectRestore(): Promise<void> {
   try {
-    const ids = await loadProjectSession()
-    // Consume once, including when disabled, so failed or stale entries are not retried.
-    await saveProjectSession([])
-    if (!currentSettings.persistInstanceState) return
+    const savedStates = await loadProjectSession()
     const projects = await loadProjects()
-    const localIds = new Set(projects.filter((project) => project.type === 'local').map((project) => project.id))
-    for (const id of ids) {
-      if (localIds.has(id)) pendingProjectRestores.add(id)
+    const restorableIds: string[] = []
+    projectSessionStates.clear()
+    for (const project of projects) {
+      const running = currentSettings.persistInstanceState
+        && project.type === 'local'
+        && savedStates[project.id]?.running === true
+      projectSessionStates.set(project.id, running)
+      if (running) restorableIds.push(project.id)
     }
+    await saveProjectSessionSnapshot()
+    for (const id of restorableIds) pendingProjectRestores.add(id)
   } catch {
     void writeLauncherLog('WARN', 'Unable to load the previous local project session')
   }
@@ -266,10 +305,13 @@ async function persistAndStopLocalProjects(): Promise<void> {
   // Honor a settings save already accepted from the renderer.
   await settingsSaveQueue
   try {
-    const ids = currentSettings.persistInstanceState
-      ? [...new Set([...launchedProjects.keys(), ...startingProjects.keys(), ...pendingProjectRestores])]
-      : []
-    await saveProjectSession(ids)
+    for (const id of new Set([...launchedProjects.keys(), ...startingProjects.keys(), ...pendingProjectRestores])) {
+      projectSessionStates.set(id, currentSettings.persistInstanceState)
+    }
+    if (!currentSettings.persistInstanceState) {
+      for (const id of projectSessionStates.keys()) projectSessionStates.set(id, false)
+    }
+    await saveProjectSessionSnapshot()
   } catch {
     void writeLauncherLog('WARN', 'Unable to save the local project session')
   }
@@ -528,7 +570,7 @@ function runCommand(command: string, args: string[], timeout = 8000, env = proce
 }
 
 async function startLocalProject(id: string, report: ProjectProgressReporter): Promise<void> {
-  if (stoppingLocalProjects) throw new Error('LOCAL_START_FAILED')
+  if (stoppingLocalProjects || removingProjects.has(id)) throw new Error('LOCAL_START_FAILED')
   if (environmentUninstalling) throw new Error('ENVIRONMENT_IN_USE')
   const existing = startingProjects.get(id)
   if (existing) return existing
@@ -593,14 +635,19 @@ async function launchLocalProject(id: string, report: ProjectProgressReporter): 
     stdio: 'ignore',
   })
   launchedProjects.set(id, child)
+  setProjectSessionState(id, true)
   child.once('exit', (code, signal) => {
     launchedProjects.delete(id)
+    setProjectSessionState(id, false)
     publishProjectChange()
     void writeLauncherLog(code === 0 ? 'INFO' : 'WARN', 'Local project process exited', { project: project.name, code, signal })
   })
   child.on('error', () => {
     // A failed termination can emit an error while the process is still alive.
-    if (typeof child.pid !== 'number') launchedProjects.delete(id)
+    if (typeof child.pid !== 'number') {
+      launchedProjects.delete(id)
+      setProjectSessionState(id, false)
+    }
     publishProjectChange()
     void writeLauncherLog('ERROR', 'Local project process failed', { project: project.name })
   })
@@ -627,19 +674,34 @@ function ensureLocalPortAvailable(port: number, host: string | undefined): Promi
 async function stopLocalProject(id: string): Promise<void> {
   pendingProjectRestores.delete(id)
   const child = launchedProjects.get(id)
-  if (!child) return
+  if (!child) {
+    setProjectSessionState(id, false)
+    return
+  }
   // Keep the runtime in use until the process exits, including failed or timed-out stops.
   if (typeof child.pid !== 'number') throw new Error('LOCAL_STOP_FAILED')
 
-  const project = (await loadProjects()).find((item) => item.id === id)
+  const project = await loadProjects()
+    .then((projects) => projects.find((item) => item.id === id))
+    .catch((error: unknown) => {
+      void writeLauncherLog('WARN', 'Unable to load project registry for graceful shutdown; attempting forced termination', {
+        projectId: id,
+        reason: error instanceof Error ? error.message : String(error),
+        stack: error instanceof Error ? error.stack : undefined,
+      })
+      return undefined
+    })
+  if (launchedProjects.get(id) !== child) return
   if (project?.type === 'local' && project.projectPath) {
     try {
       const localProject = await getLocalProject(project.projectPath)
+      if (launchedProjects.get(id) !== child) return
       if (await requestGracefulLocalShutdown(
         project.projectPath,
         getLocalWebuiUrl(localProject.host, localProject.port ?? 5267),
       )) {
         await waitForProcessExit(child, LOCAL_GRACEFUL_SHUTDOWN_TIMEOUT_MS)
+        if (launchedProjects.get(id) === child) setProjectSessionState(id, false)
         return
       }
     } catch {
@@ -648,13 +710,18 @@ async function stopLocalProject(id: string): Promise<void> {
     }
   }
 
-  if (child.exitCode !== null || child.signalCode !== null) return
+  if (launchedProjects.get(id) !== child) return
+  if (child.exitCode !== null || child.signalCode !== null) {
+    setProjectSessionState(id, false)
+    return
+  }
   if (process.platform === 'win32') {
     await runProjectCommand('taskkill', ['/pid', String(child.pid), '/t', '/f'], process.cwd(), 'LOCAL_STOP_FAILED')
   } else if (!child.kill('SIGTERM')) {
     throw new Error('LOCAL_STOP_FAILED')
   }
   await waitForProcessExit(child, LOCAL_FORCE_STOP_TIMEOUT_MS)
+  if (launchedProjects.get(id) === child) setProjectSessionState(id, false)
 }
 
 async function requestGracefulLocalShutdown(
@@ -662,7 +729,11 @@ async function requestGracefulLocalShutdown(
   target: string,
 ): Promise<boolean> {
   try {
-    const sessionToken = await getWebuiSessionToken(target, await getLocalAccessToken(projectPath))
+    const sessionToken = await getWebuiSessionToken(
+      target,
+      await getLocalAccessToken(projectPath),
+      AbortSignal.timeout(LOCAL_GRACEFUL_SHUTDOWN_TIMEOUT_MS),
+    )
     if (!sessionToken) return false
     const response = await requestWithTimeout(`${target}/api/system/shutdown`, {
       method: 'POST',
@@ -802,16 +873,19 @@ function waitForSpawn(child: ReturnType<typeof spawn>): Promise<void> {
 
 async function waitForLocalWebui(target: string, child: ReturnType<typeof spawn>): Promise<void> {
   const deadline = Date.now() + LOCAL_STARTUP_TIMEOUT_MS
+  const signal = AbortSignal.timeout(LOCAL_STARTUP_TIMEOUT_MS)
   while (Date.now() < deadline) {
     if (child.exitCode !== null || child.killed) throw new Error('LOCAL_START_FAILED')
     try {
-      const response = await requestWithTimeout(`${target}/api/health`)
+      const response = await requestWithTimeout(`${target}/api/health`, { signal })
       const health = await readJson(response) as { status?: unknown } | null
+      if (signal.aborted) break
       if (response.ok && health?.status === 'ok') return
     } catch {
       // The service can take a moment to bind its port after dependencies are installed.
     }
-    await new Promise<void>((resolve) => setTimeout(resolve, 500))
+    if (signal.aborted) break
+    await new Promise<void>((resolve) => setTimeout(resolve, Math.min(500, Math.max(0, deadline - Date.now()))))
   }
   throw new Error('LOCAL_START_TIMEOUT')
 }
@@ -971,12 +1045,24 @@ async function updateProject(value: unknown): Promise<ManagedProject> {
 }
 
 async function removeProject(id: string): Promise<void> {
-  const projects = await loadProjects()
-  if (!projects.some((project) => project.id === id)) throw new Error('PROJECT_NOT_FOUND')
-  await saveProjects(projects.filter((project) => project.id !== id))
-  invalidateProjectUpgradeCheck(id)
-  launchedProjects.delete(id)
-  pendingProjectRestores.delete(id)
+  if (removingProjects.has(id)) throw new Error('LOCAL_STOP_FAILED')
+  removingProjects.add(id)
+  try {
+    const project = (await loadProjects()).find((project) => project.id === id)
+    if (!project) throw new Error('PROJECT_NOT_FOUND')
+    pendingProjectRestores.delete(id)
+    if (project.type === 'local') {
+      await startingProjects.get(id)?.catch(() => undefined)
+      await stopLocalProject(id)
+    }
+    const projects = await loadProjects()
+    if (!projects.some((project) => project.id === id)) throw new Error('PROJECT_NOT_FOUND')
+    await saveProjects(projects.filter((project) => project.id !== id))
+    invalidateProjectUpgradeCheck(id)
+    removeProjectSessionState(id)
+  } finally {
+    removingProjects.delete(id)
+  }
 }
 
 /** Only the launcher's own top-level document may erase its log file. */
@@ -1108,7 +1194,10 @@ app.whenReady().then(async () => {
   })
   ipcMain.handle('projects:add-local', (_event, projectPath: unknown) => {
     if (typeof projectPath !== 'string') throw new Error('PROJECT_PATH_INVALID')
-    return getLocalProject(projectPath).then(registerProject).then(toManagedProject)
+    return getLocalProject(projectPath).then(registerProject).then((project) => {
+      ensureProjectSessionState(project.id)
+      return toManagedProject(project)
+    })
   })
   ipcMain.handle('projects:choose-download-directory', async () => {
     const result = await dialog.showOpenDialog({
@@ -1125,7 +1214,10 @@ app.whenReady().then(async () => {
       throw new Error('PROJECT_NAME_INVALID')
     }
     if (releaseTag !== undefined && typeof releaseTag !== 'string') throw new Error('DOWNLOAD_INPUT_INVALID')
-    return downloadProject(parentPath, name, createProjectProgressReporter(_event, requestId), releaseTag).then(toManagedProject)
+    return downloadProject(parentPath, name, createProjectProgressReporter(_event, requestId), releaseTag).then((project) => {
+      ensureProjectSessionState(project.id)
+      return toManagedProject(project)
+    })
   })
   ipcMain.handle('projects:connect-cloud', async (_event, value: unknown) => {
     if (typeof value !== 'object' || value === null) throw new Error('CLOUD_INPUT_INVALID')
@@ -1138,7 +1230,9 @@ app.whenReady().then(async () => {
     const storedAccessToken = existingProject ? decryptAccessToken(existingProject) : undefined
     await getWebuiSessionToken(normalizedUrl, suppliedAccessToken || storedAccessToken)
     const tokenDetails = suppliedAccessToken ? { encryptedAccessToken: encryptAccessToken(suppliedAccessToken) } : {}
-    return toManagedProject(await registerProject({ name: name.trim(), type: 'cloud', url: normalizedUrl, ...tokenDetails }))
+    const project = await registerProject({ name: name.trim(), type: 'cloud', url: normalizedUrl, ...tokenDetails })
+    ensureProjectSessionState(project.id)
+    return toManagedProject(project)
   })
   ipcMain.handle('projects:update', (_event, value: unknown) => updateProject(value))
   ipcMain.handle('projects:check-upgrade', async (_event, id: unknown, refresh: unknown) => {
