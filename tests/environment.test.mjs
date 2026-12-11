@@ -509,7 +509,7 @@ test('empty and staging-only roots are not managed installations, while broken i
 async function stoppingProjectFixture() {
   const child = Object.assign(new EventEmitter(), { pid: 123, exitCode: null, signalCode: null })
   const running = new Map(), timers = new Map()
-  const state = { graceful: true, forceFails: false, forceStops: 0, uninstalls: 0 }
+  const state = { graceful: true, forceFails: false, forceStops: 0, uninstalls: 0, logs: [] }
   state.projects = [{ id: 'project', name: 'Project', type: 'local', projectPath: '/project' }]
   state.sessions = new Map()
   state.starting = new Map()
@@ -525,7 +525,7 @@ async function stoppingProjectFixture() {
     path: path.posix, process: { platform: 'win32', cwd: () => '/launcher' },
     loadProjects: async () => { if (state.readError) throw state.readError; return state.projects },
     getLocalProject: async () => ({ port: 5267 }), getLocalWebuiUrl: () => 'http://localhost:5267',
-    writeLauncherLog: () => {}, publishProjectChange: () => {}, ensureLocalPortAvailable: async () => {},
+    writeLauncherLog: (...entry) => { state.logs.push(entry) }, publishProjectChange: () => {}, ensureLocalPortAvailable: async () => {},
     selectFastestPackageIndex: async () => 'https://pypi.org/simple/',
     resolveProjectEnvironment: async () => ({ python: '/managed/python', env: {} }), projectVenvMatchesPython: async () => true,
     currentSettings: { environmentVariables: {} }, mergeEnvironmentVariables: load('electron/environment-variables.ts', {}, { process }).mergeEnvironmentVariables,
@@ -664,6 +664,38 @@ test('a failed termination keeps the live process in use until a later exit', as
   f.exit()
   await f.api.uninstallLauncherEnvironment({ name: 'Python' })
   assert.equal(f.state.uninstalls, 1)
+})
+
+test('registry read failures still allow forced shutdown and retain live state if termination fails', async () => {
+  for (const forceFails of [false, true]) {
+    const f = await stoppingProjectFixture()
+    f.state.readError = new Error('registry read failed')
+    f.state.forceFails = forceFails
+    const stop = f.api.stopLocalProject('project')
+    const result = forceFails ? assert.rejects(stop, /LOCAL_STOP_FAILED/) : stop
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(f.state.forceStops, 1)
+    assert.equal(f.running.has('project'), true)
+    assert.equal(f.state.sessions.get('project'), true)
+    const warning = f.state.logs.find((entry) => entry[1].includes('Unable to load project registry'))
+    assert.equal(warning[2].reason, 'registry read failed')
+    assert.equal(warning[2].stack, f.state.readError.stack)
+    f.exit()
+    await result
+    assert.equal(f.running.has('project'), false)
+    assert.equal(f.state.sessions.get('project'), false)
+    assert.equal(f.timers.size, 0)
+  }
+})
+
+test('registry read failures remain fatal for removal without saving or stopping', async () => {
+  const f = await stoppingProjectFixture()
+  f.state.readError = new Error('registry read failed')
+  await assert.rejects(f.api.removeProject('project'), /registry read failed/)
+  assert.equal(f.state.saves, 0)
+  assert.equal(f.state.forceStops, 0)
+  assert.equal(f.running.has('project'), true)
+  assert.equal(f.state.removing.size, 0)
 })
 
 test('graceful and forced stop timeouts keep runtime removal blocked until the process exits', async () => {

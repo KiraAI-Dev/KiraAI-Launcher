@@ -681,7 +681,16 @@ async function stopLocalProject(id: string): Promise<void> {
   // Keep the runtime in use until the process exits, including failed or timed-out stops.
   if (typeof child.pid !== 'number') throw new Error('LOCAL_STOP_FAILED')
 
-  const project = (await loadProjects()).find((item) => item.id === id)
+  const project = await loadProjects()
+    .then((projects) => projects.find((item) => item.id === id))
+    .catch((error: unknown) => {
+      void writeLauncherLog('WARN', 'Unable to load project registry for graceful shutdown; attempting forced termination', {
+        projectId: id,
+        reason: error instanceof Error ? error.message : String(error),
+        stack: error instanceof Error ? error.stack : undefined,
+      })
+      return undefined
+    })
   if (project?.type === 'local' && project.projectPath) {
     try {
       const localProject = await getLocalProject(project.projectPath)
