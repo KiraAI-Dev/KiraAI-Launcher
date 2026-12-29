@@ -17,11 +17,13 @@ export type ProjectProgressReporter = (progress: ProjectProgressUpdate) => void
 export type ProjectRelease = {
   tag: string
   prerelease: boolean
+  releaseNotes?: string
 }
 
 export type ProjectUpgradeCheck = {
   currentVersion: string
   targetVersion: string
+  releaseNotes?: string
   updateAvailable: boolean
   requiresStart?: true
 }

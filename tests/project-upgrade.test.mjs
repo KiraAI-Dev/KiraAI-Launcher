@@ -130,9 +130,22 @@ test('check handles missing credentials and unsupported update endpoints without
   assert.deepEqual(unsupported.requests.map(({ init }) => init.method), ['GET'])
 })
 
+test('upgrade notes belong to the selected stable version and tolerate missing or malformed bodies', async () => {
+  for (const body of ['  ## Changes  ', null, undefined, 123]) {
+    const payload = releases()
+    payload.releases.forEach((release) => { release.body = release.tag_name === target ? body : 'Wrong version' })
+    payload.releases.reverse()
+    const api = fixture(() => payload)
+    const check = await api.checkProjectUpgrade(instance)
+    assert.equal(check.targetVersion, target)
+    assert.equal(check.releaseNotes, typeof body === 'string' ? '## Changes' : undefined)
+    assert.equal(api.requests.length, 1)
+  }
+})
+
 test('stopped local instances only require startup if the installed version is older than the latest stable release', async () => {
   const api = fixture(() => assert.fail('Unexpected request to a stopped instance'), {
-    listProjectReleases: async () => [{ tag: 'v3.9.0', prerelease: false }, { tag: 'v4.0.0', prerelease: true }, { tag: target, prerelease: false }],
+    listProjectReleases: async () => [{ tag: 'v3.9.0', prerelease: false }, { tag: 'v4.0.0', prerelease: true }, { tag: target, prerelease: false, releaseNotes: 'Stable notes' }],
   })
   for (const installed of [target, '3.10.0', 'v3.10.1']) {
     const checked = await api.checkStoppedProjectUpgrade(installed)
@@ -144,6 +157,7 @@ test('stopped local instances only require startup if the installed version is o
   assert.equal(checked.targetVersion, target)
   assert.equal(checked.updateAvailable, true)
   assert.equal(checked.requiresStart, true)
+  assert.equal(checked.releaseNotes, 'Stable notes')
   assert.deepEqual(api.sessions, [])
 })
 
