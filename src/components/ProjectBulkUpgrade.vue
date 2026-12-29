@@ -1,13 +1,16 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { NButton, NCheckbox, NList, NListItem, NModal, NProgress, NSpace, NTag, NText } from 'naive-ui'
+import { NButton, NIcon, NCheckbox, NList, NListItem, NModal, NProgress, NSpace, NTag, NText } from 'naive-ui'
 import type { ProjectUpgradeCheck, ProjectUpgradeProgress } from '../../electron/types'
-import { projectBulkUpgradeMessages, type Language } from '../i18n/messages'
+import { ChevronDownOutline, ChevronUpOutline } from '@vicons/ionicons5'
+import LauncherReleaseNotes from './LauncherReleaseNotes.vue'
+import { messages, projectBulkUpgradeMessages, type Language } from '../i18n/messages'
 
 type Row = {
   id: string
   name: string
   check?: ProjectUpgradeCheck
+  notesExpanded?: boolean
   state: 'checking' | 'available' | 'current' | 'skipped' | 'running' | 'success' | 'failed'
   progress?: ProjectUpgradeProgress
   error?: unknown
@@ -22,13 +25,14 @@ const props = defineProps<{
   language: Language
   formatError: (error: unknown) => string
 }>()
-const emit = defineEmits<{ close: []; finished: []; checked: [id: string, result: { check: ProjectUpgradeCheck } | { error: unknown }] }>()
+const emit = defineEmits<{ openLink: [url: string]; close: []; finished: []; checked: [id: string, result: { check: ProjectUpgradeCheck } | { error: unknown }] }>()
 const singleProject = ref<SingleProject>()
 const rows = ref<Row[]>([])
 const selection = ref<string[]>([])
 const checking = ref(false)
 const updating = ref(false)
 const text = computed(() => projectBulkUpgradeMessages[props.language])
+const notesText = computed(() => messages[props.language].aboutText)
 const eligible = computed(() => rows.value.filter((row) => row.state === 'available'))
 const selectedTargets = computed(() => {
   const selected = new Set(selection.value)
@@ -149,6 +153,13 @@ onBeforeUnmount(() => removeProgressListener?.())
             <n-tag size="small" :bordered="false" :type="statusType(row.state)">{{ text.states[row.state] }}</n-tag>
           </n-space>
           <n-text v-if="row.check" depth="3">{{ row.check.updateAvailable ? text.versionChange.replace('{current}', row.check.currentVersion).replace('{target}', row.check.targetVersion) : text.version.replace('{current}', row.check.currentVersion) }}</n-text>
+          <div v-if="row.check?.updateAvailable" class="upgrade-notes">
+            <n-button text type="primary" size="small" :aria-expanded="!!row.notesExpanded" @click="row.notesExpanded = !row.notesExpanded">
+              <template #icon><n-icon :component="row.notesExpanded ? ChevronUpOutline : ChevronDownOutline" /></template>
+              {{ notesText.releaseNotes }}
+            </n-button>
+            <LauncherReleaseNotes v-if="row.notesExpanded" base-url="https://github.com/KiraAI-Dev/KiraAI/" :markdown="row.check.releaseNotes || ''" :empty-text="notesText.noReleaseNotes" @open-link="emit('openLink', $event)" />
+          </div>
           <template v-if="row.state === 'running' && row.progress">
             <div><n-text depth="3" role="status">{{ text.phases[row.progress.phase] }}</n-text></div>
             <n-progress v-if="row.progress.percentage !== undefined" type="line" :percentage="row.progress.percentage" processing :aria-label="text.phases[row.progress.phase]" />
@@ -168,5 +179,6 @@ onBeforeUnmount(() => removeProgressListener?.())
 </template>
 
 <style scoped>
+.upgrade-notes { margin-top: 8px; }
 .upgrade-error { white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>

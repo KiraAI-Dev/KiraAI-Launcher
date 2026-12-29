@@ -390,11 +390,11 @@ function releaseListFixture(response) {
 
 test('release list filters drafts and invalid entries, deduplicates tags and retains prereleases', async () => {
   const fixture = releaseListFixture(Response.json([
-    { tag_name: 'v2', prerelease: false }, { tag_name: 'v3/rc', prerelease: true },
+    { tag_name: 'v2', prerelease: false, body: '  ## Changes  ' }, { tag_name: 'v3/rc', prerelease: true },
     { tag_name: 'v4', draft: true }, { tag_name: 'v2' }, null, {}, { tag_name: ' ' },
   ], { headers: { link: '<https://api.github.com/repos/KiraAI-Dev/KiraAI/releases?page=2>; rel="next"' } }))
   const result = await fixture.run()
-  assert.deepEqual(JSON.parse(JSON.stringify(result)), [{ tag: 'v2', prerelease: false }, { tag: 'v3/rc', prerelease: true }])
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), [{ tag: 'v2', prerelease: false, releaseNotes: '## Changes' }, { tag: 'v3/rc', prerelease: true }])
   assert.deepEqual(fixture.requests, ['https://api.github.com/repos/KiraAI-Dev/KiraAI/releases?per_page=50'])
 })
 

@@ -12,7 +12,7 @@ type UpgradeCheckEntry = {
   cached?: { value: ProjectUpgradeCheck; expiresAt: number }
 }
 type Version = { parts: number[]; prerelease: boolean }
-type Release = { tag_name?: unknown; draft?: unknown; prerelease?: unknown }
+type Release = { body?: unknown; tag_name?: unknown; draft?: unknown; prerelease?: unknown }
 type UpdateTask = { id: string; status: 'running' | 'restarting' | 'failed'; percentage: number; message?: string }
 
 const requestTimeout = 20_000
@@ -72,14 +72,16 @@ async function getSession(instance: Instance): Promise<string> {
 }
 
 function checkStableRelease(currentVersion: string, current: Version, releases: ProjectRelease[]): ProjectUpgradeCheck {
-  let latest: { tag: string; version: Version } | undefined
-  for (const { tag, prerelease } of releases) {
+  let latest: { release: ProjectRelease; version: Version } | undefined
+  for (const release of releases) {
+    const { tag, prerelease } = release
     if (prerelease) continue
     const version = parseVersion(tag)
-    if (version && !version.prerelease && (!latest || compareVersions(version, latest.version) > 0)) latest = { tag, version }
+    if (version && !version.prerelease && (!latest || compareVersions(version, latest.version) > 0)) latest = { release, version }
   }
   if (!latest) throw upgradeError('PROJECT_UPGRADE_NO_STABLE_RELEASE')
-  return { currentVersion, targetVersion: latest.tag, updateAvailable: compareVersions(current, latest.version) < 0 }
+  const updateAvailable = compareVersions(current, latest.version) < 0
+  return { currentVersion, targetVersion: latest.release.tag, updateAvailable, releaseNotes: updateAvailable ? latest.release.releaseNotes : undefined }
 }
 
 async function checkRelease(url: string, token: string): Promise<ProjectUpgradeCheck> {
@@ -89,7 +91,11 @@ async function checkRelease(url: string, token: string): Promise<ProjectUpgradeC
   if (typeof currentVersion !== 'string' || !current || !Array.isArray(response?.releases)) throw upgradeError('PROJECT_UPGRADE_INVALID_RESPONSE')
 
   const releases = (response.releases as (Release | null)[]).flatMap((release) =>
-    release && !release.draft && typeof release.tag_name === 'string' ? [{ tag: release.tag_name, prerelease: Boolean(release.prerelease) }] : [],
+    release && !release.draft && typeof release.tag_name === 'string' ? [{
+      tag: release.tag_name,
+      prerelease: Boolean(release.prerelease),
+      releaseNotes: typeof release.body === 'string' ? release.body.trim() : undefined,
+    }] : [],
   )
   return checkStableRelease(currentVersion, current, releases)
 }

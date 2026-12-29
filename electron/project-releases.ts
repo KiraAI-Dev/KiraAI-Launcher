@@ -54,7 +54,11 @@ async function fetchProjectReleases(): Promise<ProjectRelease[]> {
     for (const release of payload.slice(0, 50)) {
       if (!release || release.draft || typeof release.tag_name !== 'string' || !release.tag_name.trim()) continue
       if (!releases.some(({ tag }) => tag === release.tag_name)) {
-        releases.push({ tag: release.tag_name, prerelease: release.prerelease === true })
+        releases.push({
+          tag: release.tag_name,
+          prerelease: release.prerelease === true,
+          releaseNotes: typeof release.body === 'string' ? release.body.trim() : undefined,
+        })
       }
     }
     return releases
